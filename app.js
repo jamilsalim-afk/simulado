@@ -38,21 +38,39 @@
   }
   function salvarPrefs() { store.set("prefs", prefs); aplicarPrefs(); }
 
-  /* ---------- Backend de demonstração (trocar por Supabase) ---------- */
+  /* ---------- Backend ----------
+   * Com APPS_SCRIPT_URL preenchido (config.js): contas, plano, contagem diária, comprovante e
+   * comentários ficam na planilha Google, via Apps Script. O navegador guarda só um código de
+   * sessão — nunca e-mail com senha.
+   * Sem APPS_SCRIPT_URL: modo demonstração, tudo neste navegador (só para testar as telas). */
+  const REMOTO = !!CFG.APPS_SCRIPT_URL;
+  let USUARIO = null;
+  async function api(acao, dados) {
+    let r;
+    try {
+      r = await fetch(CFG.APPS_SCRIPT_URL, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify(Object.assign({ acao, token: store.get("token", null) }, dados || {})) });
+    } catch (e) { throw new Error("Sem conexão com o servidor. Verifique a internet e tente de novo."); }
+    let j; try { j = await r.json(); } catch (e) { throw new Error("Resposta inválida do servidor."); }
+    if (!j.ok) { const err = new Error(j.erro || "Erro no servidor."); err.codigo = j.codigo; if (j.codigo === "SESSAO") { store.del("token"); USUARIO = null; } throw err; }
+    return j;
+  }
   async function hash(txt) {
     try { const b = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(txt)); return Array.from(new Uint8Array(b)).map((x) => x.toString(16).padStart(2, "0")).join(""); }
     catch (e) { let h = 0; for (const c of txt) h = (h * 31 + c.charCodeAt(0)) | 0; return "x" + h; }
   }
   const backend = {
     usuarios() { return store.get("usuarios", {}); },
-    salvarUsuario(u) { const all = this.usuarios(); all[u.email] = u; store.set("usuarios", all); },
-    async cadastrar({ nome, email, celular, senha }) {
-      email = email.trim().toLowerCase();
+    salvarUsuario(u) { if (REMOTO) { USUARIO = u; return; } const all = this.usuarios(); all[u.email] = u; store.set("usuarios", all); USUARIO = u; },
+    async cadastrar(d) {
+      if (REMOTO) { const r = await api("cadastrar", { nome: d.nome, email: d.email, celular: d.celular, senha: d.senha, aceite: !!d.aceite }); store.set("token", r.token); USUARIO = r.usuario; return USUARIO; }
+      const email = d.email.trim().toLowerCase();
       if (this.usuarios()[email]) throw new Error("Já existe uma conta com este e-mail.");
-      const u = { id: "ALU-" + String(Date.now()).slice(-6), nome: nome.trim(), email, celular, senhaHash: await hash(senha), criadoEm: hoje(), consentimento: hoje(), pagamento: null, comprovante: null };
+      const u = { id: "ALU-" + String(Date.now()).slice(-6), nome: d.nome.trim(), email, celular: d.celular, senhaHash: await hash(d.senha), criadoEm: hoje(), consentimento: hoje(), pagamento: null, comprovante: null };
       this.salvarUsuario(u); store.set("sessao", email); return u;
     },
     async entrar(email, senha) {
+      if (REMOTO) { const r = await api("entrar", { email, senha }); store.set("token", r.token); USUARIO = r.usuario; return USUARIO; }
       email = email.trim().toLowerCase();
       const u = this.usuarios()[email];
       const tent = store.get("tentativas:" + email, { n: 0, ate: 0 });
@@ -62,20 +80,32 @@
         store.set("tentativas:" + email, tent);
         throw new Error("E-mail ou senha incorretos.");
       }
-      store.del("tentativas:" + email); store.set("sessao", email); return u;
+      store.del("tentativas:" + email); store.set("sessao", email); USUARIO = u; return u;
     },
-    sair() { store.del("sessao"); },
-    atual() { const e = store.get("sessao", null); return e ? this.usuarios()[e] || null : null; }
+    async sair() { if (REMOTO) { try { await api("sair"); } catch (e) { } store.del("token"); store.del("cacheQuestoes"); } else store.del("sessao"); USUARIO = null; },
+    atual() { return USUARIO; },
+    async carregar() {
+      if (REMOTO) {
+        if (!store.get("token", null)) { USUARIO = null; return null; }
+        try { USUARIO = (await api("eu")).usuario; } catch (e) { if (e.codigo === "SESSAO") USUARIO = null; else toast(e.message); }
+      } else { const e = store.get("sessao", null); USUARIO = e ? this.usuarios()[e] || null : null; }
+      return USUARIO;
+    }
   };
   function plano(u) {
+    if (u && u.planoInfo) return u.planoInfo;
     if (!u || !u.pagamento) return { pago: false, status: u && u.comprovante ? "Comprovante enviado" : "Gratuito" };
     const venc = addDias(u.pagamento, CFG.DIAS_ACESSO || 30);
     if (venc < hoje()) return { pago: false, status: "Gratuito", venceu: venc };
     return { pago: true, status: "Pago", vencimento: venc };
   }
   function usoHoje(u) { return store.get(`uso:${u.email}:${hoje()}`, 0); }
-  function registrarUso(u) { store.set(`uso:${u.email}:${hoje()}`, usoHoje(u) + 1); }
-  function restantes(u) { return plano(u).pago ? Infinity : Math.max(0, (CFG.LIMITE_GRATIS || 2) - usoHoje(u)); }
+  function registrarUsoLocal(u) { store.set(`uso:${u.email}:${hoje()}`, usoHoje(u) + 1); }
+  function restantes(u) {
+    if (plano(u).pago) return Infinity;
+    if (REMOTO) return Math.max(0, Number(u.restantes) || 0);
+    return Math.max(0, (CFG.LIMITE_GRATIS || 2) - usoHoje(u));
+  }
 
   /* ---------- Questões: planilha publicada (CSV) ou demonstração ---------- */
   let QUESTOES = [];
@@ -96,7 +126,12 @@
   }
   async function carregarQuestoes() {
     let lista = null;
-    if (CFG.SHEET_CSV_URL) {
+    if (REMOTO) {
+      if (!USUARIO) { QUESTOES = []; return; }
+      try { lista = (await api("questoes")).questoes; fonteDados = "planilha Google"; store.set("cacheQuestoes", lista); }
+      catch (e) { lista = store.get("cacheQuestoes", null); fonteDados = lista ? "cópia salva (sem conexão)" : "nenhuma"; if (!lista) { toast(e.message); lista = []; } }
+    }
+    else if (CFG.SHEET_CSV_URL) {
       try {
         const r = await fetch(CFG.SHEET_CSV_URL, { cache: "no-store" });
         if (!r.ok) throw new Error(r.status);
@@ -104,7 +139,7 @@
         store.set("cacheQuestoes", lista);
       } catch (e) { lista = store.get("cacheQuestoes", null); fonteDados = lista ? "cópia salva da planilha (sem internet)" : "demonstração"; }
     }
-    if (!lista) lista = window.QUESTOES_DEMO || [];
+    if (!lista) { lista = window.QUESTOES_DEMO || []; fonteDados = "demonstração"; }
     QUESTOES = lista.filter((q) => (q.status || "").toLowerCase() === "publicada" && q.enunciado && q.gabarito).map((q) => {
       const alts = ["alt_a", "alt_b", "alt_c", "alt_d", "alt_e"].map((k) => q[k]).filter(Boolean);
       const ce = (q.tipo_questao || "").startsWith("certo");
@@ -114,7 +149,7 @@
   const letraDe = (q, i) => (q.ce ? q.alts[i] : LETRAS[i]);
 
   /* ---------- Histórico e comentários (por usuário, neste aparelho) ---------- */
-  const hist = { get(u) { return store.get("hist:" + u.email, {}); }, set(u, h) { store.set("hist:" + u.email, h); } };
+  const hist = { get(u) { return store.get("hist:" + (u.id || u.email), {}); }, set(u, h) { store.set("hist:" + (u.id || u.email), h); } };
   function registrarResposta(u, q, marcada) {
     const h = hist.get(u); const certa = marcada === q.gabarito;
     h[q.id] = { r: marcada, ok: certa, em: Date.now() }; hist.set(u, h); return certa;
@@ -123,7 +158,8 @@
     "JUR-PEN-0001": [{ id: "c1", autor: "Rafaela M.", tipo: "Macete", texto: "Abolitio apaga o crime, não o prejuízo: a vítima ainda pode cobrar na esfera cível.", votos: 38, aprovado: true }],
     "JUR-PEN-0003": [{ id: "c2", autor: "Equipe", tipo: "Macete", texto: "FURTO com explosivo é hediondo; ROUBO com explosivo não. A lista da lei é taxativa.", votos: 21, aprovado: true }]
   };
-  function comentarios(qid) { const all = store.get("comentarios", COMENT_SEED); return all[qid] || []; }
+  const comCache = {};
+  function comentarios(qid) { if (REMOTO) return comCache[qid] || []; const all = store.get("comentarios", COMENT_SEED); return all[qid] || []; }
   function salvarComentarios(qid, lista) { const all = store.get("comentarios", COMENT_SEED); all[qid] = lista; store.set("comentarios", all); }
 
   /* ---------- Filtros ---------- */
@@ -246,6 +282,7 @@
         <button class="btn primary block" type="submit">Entrar</button>
         <button type="button" class="btn ghost" data-act="esqueci">Esqueci minha senha</button>
       </form>
+      ${REMOTO ? "" : '<div class="notice warn small" role="note"><b>Modo demonstração:</b> sem a planilha ligada, a conta fica só neste navegador. Para usar a planilha, preencha APPS_SCRIPT_URL em config.js.</div>'}
       <div class="card stack" style="align-items:center"><p class="muted">Ainda não tem conta?</p><a class="btn accent block" href="#cadastro">Criar conta grátis</a></div>
     </div>`;
 
@@ -327,7 +364,8 @@
     const riscadas = sessao.riscadas[q.id] || [];
     const marcada = resp ? resp.r : null;
     const verCom = !!(resp && resp.verCom);
-    const coms = comentarios(q.id).filter((c) => c.aprovado || c.autorEmail === u.email).sort((a, b) => b.votos - a.votos);
+    const coms = comentarios(q.id).filter((c) => REMOTO || c.aprovado || c.autorEmail === u.email).sort((a, b) => b.votos - a.votos);
+    const comCarregando = REMOTO && verCom && !comCache[q.id];
     const meta = [q.materia, q.assunto, q.area + (q.subarea ? " · " + q.subarea : ""), q.esfera].filter(Boolean).map((t) => `<span class="badge">${esc(t)}</span>`).join("");
     const origem = q.origem === "Oficial" ? `<span class="badge">${esc([q.banca, q.ano, q.exame_orgao].filter(Boolean).join(" · "))}</span>` : `<span class="badge ia">${q.origem === "IA" ? "Gerada por IA" : "Autoral"}${q.estilo_banca ? " · estilo " + esc(q.estilo_banca) : ""}</span>`;
     const tempo = sessao.modo === "simulado" && sessao.limiteMs ? `<span class="badge dark" id="timer" role="timer" aria-live="off"></span>` : "";
@@ -345,11 +383,11 @@
     const correcao = corrigida ? `
       <div class="feedback ${acertou ? "ok" : "bad"}" role="status">${acertou ? ICON.ok + " Correta! Você acertou." : ICON.x + ` Você errou. Resposta certa: ${esc(q.gabarito)}.`}</div>
       <div class="card stack"><div class="row"><span class="badge dark">Comentário oficial</span></div><p>${esc(q.comentario_oficial)}</p>${q.fundamento ? `<p class="small" style="color:var(--primary);font-weight:700">${esc(q.fundamento)}</p>` : ""}</div>
-      <button class="btn block" data-act="ver-comentarios" aria-expanded="${verCom}" aria-controls="painel-com">${verCom ? "Fechar comentários" : `Ver comentários (${coms.length})`}</button>` : "";
+      <button class="btn block" data-act="ver-comentarios" aria-expanded="${verCom}" aria-controls="painel-com">${verCom ? "Fechar comentários" : (REMOTO && !comCache[q.id] ? "Ver comentários" : `Ver comentários (${coms.length})`)}</button>` : "";
     const painel = corrigida && verCom ? `
       <section class="card stack" id="painel-com" aria-labelledby="h-com"><h2 id="h-com">Comentários da comunidade (${coms.length})</h2>
-        <div class="list-divided">${coms.length ? coms.map((c) => `<div class="comment"><div class="row"><b>${esc(c.autor)}</b>${c.tipo ? `<span class="badge">${esc(c.tipo)}</span>` : ""}${c.aprovado ? "" : '<span class="badge ia">Aguardando aprovação</span>'}</div><p>${esc(c.texto)}</p>
-          <div class="row"><button class="vote" data-act="votar" data-v="${esc(c.id)}" aria-pressed="${(c.votantes || []).includes(u.email)}">▲ Útil · ${c.votos}</button></div></div>`).join("") : '<p class="muted comment">Ninguém comentou ainda. Seja o primeiro.</p>'}</div>
+        <div class="list-divided">${comCarregando ? '<p class="muted comment">Carregando comentários…</p>' : coms.length ? coms.map((c) => `<div class="comment"><div class="row"><b>${esc(c.autor)}</b>${c.tipo ? `<span class="badge">${esc(c.tipo)}</span>` : ""}${c.aprovado ? "" : '<span class="badge ia">Aguardando aprovação</span>'}</div><p>${esc(c.texto)}</p>
+          <div class="row"><button class="vote" data-act="votar" data-v="${esc(c.id)}" aria-pressed="${REMOTO ? !!c.votei : (c.votantes || []).includes(u.email)}">▲ Útil · ${c.votos}</button></div></div>`).join("") : '<p class="muted comment">Ninguém comentou ainda. Seja o primeiro.</p>'}</div>
         <form class="stack" data-form="comentario"><div class="field"><label for="tipo-com">Tipo</label><select class="input" id="tipo-com" name="tipo"><option>Explicação</option><option>Dúvida</option><option>Macete</option></select></div>
           <div class="field"><label for="txt-com">Seu comentário</label><textarea class="input" id="txt-com" name="texto" maxlength="800" required></textarea><span class="hint">Aparece para todos depois da aprovação da equipe.</span></div>
           <button class="btn primary" type="submit">Publicar comentário</button></form>
@@ -462,7 +500,7 @@
           <label class="btn primary block" for="comp" style="cursor:pointer">${ICON.down} Enviar comprovante</label><input id="comp" type="file" accept="image/*,application/pdf" class="sr-only" data-comprovante>
           <div class="notice" role="status">Status: <b>${p.pago ? "plano pago ativo" : (u.comprovante ? "comprovante enviado, aguardando conferência" : "aguardando pagamento")}</b></div>
           <p class="hint">Você pode cancelar em até 7 dias após o pagamento e receber o valor de volta.</p>
-          ${CFG.DEMO ? '<button class="btn ghost" data-act="demo-pago">Demonstração: simular PIX conferido pela equipe</button>' : ""}</div>
+          ${CFG.DEMO && !REMOTO ? '<button class="btn ghost" data-act="demo-pago">Demonstração: simular PIX conferido pela equipe</button>' : ""}</div>
       </div></div>`;
   };
 
@@ -565,7 +603,7 @@
     const el = e.target.closest("[data-act]"); if (!el) return;
     const act = el.dataset.act; const u = backend.atual();
     if (act === "ver-senha") { const i = $("#senha"); const on = i.type === "password"; i.type = on ? "text" : "password"; el.setAttribute("aria-pressed", String(on)); el.textContent = on ? "Ocultar" : "Mostrar"; }
-    else if (act === "esqueci") toast("Na versão final, enviaremos um link de nova senha para o seu e-mail.");
+    else if (act === "esqueci") toast(REMOTO ? "Fale com a equipe: ela gera uma senha temporária para você." : "Demonstração: crie outra conta para testar.");
     else if (act === "area") { filtro.sel = { area: [el.dataset.v] }; store.set("filtro", filtro); go("#filtros"); }
     else if (act === "limpar") { filtro.sel = {}; filtro.historico = "todas"; store.set("filtro", filtro); render(); }
     else if (act === "comecar") {
@@ -582,7 +620,9 @@
     else if (act === "riscar") { const id = sessao.ids[sessao.i]; const arr = sessao.riscadas[id] || []; const L = el.dataset.v; sessao.riscadas[id] = arr.includes(L) ? arr.filter((x) => x !== L) : arr.concat(L); salvarSessao(); render(); }
     else if (act === "ouvir") { const q = QUESTOES.find((x) => x.id === sessao.ids[sessao.i]); falar(q.enunciado + ". " + q.alts.map((a, i) => (q.ce ? "" : "Alternativa " + LETRAS[i] + ": ") + a).join(". ")); }
     else if (act === "fonte" || act === "fonte-menos") { prefs.escala = Math.min(200, Math.max(100, prefs.escala + (act === "fonte" ? 10 : -10))); salvarPrefs(); anunciar(`Texto em ${prefs.escala}%`); }
-    else if (act === "ver-comentarios") { const id = sessao.ids[sessao.i]; sessao.respostas[id].verCom = !sessao.respostas[id].verCom; salvarSessao(); render(); const p = $("#painel-com"); if (p) { p.scrollIntoView({ behavior: prefs.reduzir ? "auto" : "smooth", block: "start" }); $("#h-com").setAttribute("tabindex", "-1"); $("#h-com").focus(); } }
+    else if (act === "ver-comentarios") { const id = sessao.ids[sessao.i]; sessao.respostas[id].verCom = !sessao.respostas[id].verCom; salvarSessao(); render();
+      if (REMOTO && sessao.respostas[id].verCom) { try { comCache[id] = (await api("comentarios", { qid: id })).comentarios; } catch (err) { comCache[id] = []; toast(err.message); } render(); } const p = $("#painel-com"); if (p) { p.scrollIntoView({ behavior: prefs.reduzir ? "auto" : "smooth", block: "start" }); $("#h-com").setAttribute("tabindex", "-1"); $("#h-com").focus(); } }
+    else if (act === "votar" && REMOTO) { const qid = sessao.ids[sessao.i]; try { comCache[qid] = (await api("votar", { cid: el.dataset.v })).comentarios; render(); } catch (err) { toast(err.message); } }
     else if (act === "votar") {
       const qid = sessao.ids[sessao.i]; const lista = comentarios(qid); const c = lista.find((x) => x.id === el.dataset.v); if (!c) return;
       c.votantes = c.votantes || []; if (c.votantes.includes(u.email)) { c.votantes = c.votantes.filter((x) => x !== u.email); c.votos--; } else { c.votantes.push(u.email); c.votos++; }
@@ -590,10 +630,10 @@
     }
     else if (act === "reportar") { const id = sessao.ids[sessao.i]; sessao.respostas[id].reportar = !sessao.respostas[id].reportar; salvarSessao(); render(); const s = $("#motivo"); if (s) s.focus(); }
     else if (act === "proxima") proxima();
-    else if (act === "sair") { backend.sair(); go("#login"); }
+    else if (act === "sair") { await backend.sair(); QUESTOES = []; go("#login"); }
     else if (act === "instalar" && promptInstalar) { promptInstalar.prompt(); const r = await promptInstalar.userChoice; promptInstalar = null; if (r.outcome === "accepted") toast("App instalado! Procure o ícone na tela inicial."); render(); }
     else if (act === "copiar-pix") { try { await navigator.clipboard.writeText(CFG.PIX_COPIA_E_COLA); toast("Código PIX copiado."); } catch (err) { toast("Não deu para copiar. Código: " + CFG.PIX_COPIA_E_COLA); } }
-    else if (act === "demo-pago") { u.pagamento = hoje(); u.comprovante = u.comprovante || "demo"; backend.salvarUsuario(u); toast("Demonstração: plano pago ativo por " + (CFG.DIAS_ACESSO || 30) + " dias."); go("#inicio"); }
+    else if (act === "demo-pago" && !REMOTO) { u.pagamento = hoje(); u.comprovante = u.comprovante || "demo"; backend.salvarUsuario(u); toast("Demonstração: plano pago ativo por " + (CFG.DIAS_ACESSO || 30) + " dias."); go("#inicio"); }
   });
 
   document.addEventListener("change", (e) => {
@@ -615,7 +655,18 @@
     else if (el.dataset.vel !== undefined) { prefs.velocidade = Number(el.value); salvarPrefs(); }
     else if (el.dataset.extra !== undefined) { prefs.tempoExtra = Number(el.value); salvarPrefs(); }
     else if (el.dataset.escala !== undefined) { prefs.escala = Number(el.value); salvarPrefs(); }
-    else if (el.dataset.comprovante !== undefined && el.files && el.files[0]) { u.comprovante = el.files[0].name; backend.salvarUsuario(u); toast("Comprovante enviado. Avisaremos por e-mail quando o acesso for liberado."); render(); }
+    else if (el.dataset.comprovante !== undefined && el.files && el.files[0]) {
+      const f = el.files[0];
+      if (!REMOTO) { u.comprovante = f.name; backend.salvarUsuario(u); toast("Comprovante enviado. Avisaremos por e-mail quando o acesso for liberado."); render(); return; }
+      if (f.size > 5 * 1024 * 1024) { toast("Arquivo maior que 5 MB."); return; }
+      toast("Enviando comprovante…");
+      const rd = new FileReader();
+      rd.onload = async () => {
+        try { const r = await api("comprovante", { nome: f.name, tipo: f.type, base64: String(rd.result).split(",")[1] }); USUARIO = r.usuario; toast("Comprovante enviado. Avisaremos por e-mail quando o acesso for liberado."); render(); }
+        catch (err) { toast(err.message); }
+      };
+      rd.readAsDataURL(f);
+    }
   });
   document.addEventListener("input", (e) => {
     const el = e.target;
@@ -626,20 +677,28 @@
     const f = e.target; const tipo = f.dataset.form; if (!tipo) return; e.preventDefault();
     const d = Object.fromEntries(new FormData(f).entries()); const erro = $("#erro");
     try {
-      if (tipo === "login") { if (!d.email || !d.senha) throw new Error("Preencha e-mail e senha."); await backend.entrar(d.email, d.senha); go("#inicio"); }
+      if (tipo === "login") { if (!d.email || !d.senha) throw new Error("Preencha e-mail e senha."); const bt = f.querySelector("[type=submit]"); bt.disabled = true; bt.textContent = "Entrando…";
+        try { await backend.entrar(d.email, d.senha); await carregarQuestoes(); } finally { bt.disabled = false; bt.textContent = "Entrar"; }
+        go("#inicio"); }
       else if (tipo === "cadastro") {
         if (!d.nome || !d.email || !d.senha) throw new Error("Preencha nome, e-mail e senha.");
         if (!/^\S+@\S+\.\S+$/.test(d.email)) throw new Error("Digite um e-mail válido.");
         if (d.senha.length < 8) throw new Error("A senha precisa ter pelo menos 8 caracteres.");
         if (!d.aceite) throw new Error("Para criar a conta, aceite os Termos e a Política de privacidade.");
-        await backend.cadastrar(d); toast("Conta criada! Você tem " + CFG.LIMITE_GRATIS + " questões grátis por dia."); go("#inicio");
+        const bt = f.querySelector("[type=submit]"); bt.disabled = true; bt.textContent = "Criando conta…";
+        try { await backend.cadastrar(d); await carregarQuestoes(); } finally { bt.disabled = false; bt.textContent = "Criar conta grátis"; }
+        toast("Conta criada! Você tem " + CFG.LIMITE_GRATIS + " questões grátis por dia."); go("#inicio");
       }
       else if (tipo === "responder") {
         const u = backend.atual(); const id = sessao.ids[sessao.i]; const r = sessao.respostas[id];
         if (!r || !r.r) return;
         if (sessao.modo === "treino") {
           if (restantes(u) <= 0) { go("#limite"); return; }
-          r.enviada = true; registrarUso(u); salvarSessao();
+          if (REMOTO) {
+            try { const res = await api("responder", { qid: id }); USUARIO.restantes = res.restantes; }
+            catch (err) { if (err.codigo === "LIMITE") { USUARIO.restantes = 0; go("#limite"); return; } throw err; }
+          } else registrarUsoLocal(u);
+          r.enviada = true; salvarSessao();
           const q = QUESTOES.find((x) => x.id === id); const ok = registrarResposta(u, q, r.r);
           render(); anunciar(ok ? "Correta! Você acertou." : `Você errou. Resposta certa: ${q.gabarito}.`);
           const fb = $(".feedback"); if (fb) fb.scrollIntoView({ behavior: prefs.reduzir ? "auto" : "smooth", block: "center" });
@@ -648,14 +707,17 @@
         }
       }
       else if (tipo === "comentario") {
-        const u = backend.atual(); const qid = sessao.ids[sessao.i]; const lista = comentarios(qid);
+        const u = backend.atual(); const qid = sessao.ids[sessao.i];
         if (!d.texto || !d.texto.trim()) return;
+        if (REMOTO) { comCache[qid] = (await api("comentar", { qid, tipo: d.tipo, texto: d.texto })).comentarios; toast("Comentário enviado para aprovação."); render(); return; }
+        const lista = comentarios(qid);
         lista.push({ id: "c" + Date.now(), autor: u.nome.split(" ")[0], autorEmail: u.email, tipo: d.tipo, texto: d.texto.trim(), votos: 0, aprovado: false });
         salvarComentarios(qid, lista); toast("Comentário enviado para aprovação."); render();
       }
       else if (tipo === "reporte") {
-        const u = backend.atual(); const id = sessao.ids[sessao.i]; const r = store.get("reportes", []);
-        r.push({ q: id, motivo: d.motivo, por: u.email, em: hoje() }); store.set("reportes", r);
+        const u = backend.atual(); const id = sessao.ids[sessao.i];
+        if (REMOTO) await api("reportar", { qid: id, motivo: d.motivo });
+        else { const r = store.get("reportes", []); r.push({ q: id, motivo: d.motivo, por: u.email, em: hoje() }); store.set("reportes", r); }
         sessao.respostas[id].reportar = false; salvarSessao(); render(); toast("Obrigado! A equipe vai revisar esta questão.");
       }
       else if (tipo === "exportar") {
@@ -681,7 +743,8 @@
 
   /* ---------- Início ---------- */
   aplicarPrefs();
-  carregarQuestoes().then(render);
+  $("#main").innerHTML = '<p class="muted" style="padding:24px" role="status">Carregando…</p>';
+  backend.carregar().then(carregarQuestoes).then(render).catch((e) => { toast(e.message); render(); });
   if ("serviceWorker" in navigator && location.protocol === "https:") {
     navigator.serviceWorker.register("sw.js").catch(() => { /* hospedagem sem suporte: o app funciona igual, só sem modo offline */ });
   }
